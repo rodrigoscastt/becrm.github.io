@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="es"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Business Express - CRM Pipeline</title>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com/"></script>
+    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
+</head>
+<body id="artifacts-component-root-html">
+    <div id="root"></div>
+    
+    <script type="text/babel">
+        const { useState } = React;
+        const { Plus, Truck, Package, Clock, DollarSign, Phone, Mail, Building, MapPin, Calendar, Eye, Trash2, FileText, Users } = lucide;
+
+        const BusinessExpressCRM = () => {
+            const [clients, setClients] = useState([
+                {
+                    id: 1,
+                    name: "Walmart México",
+                    contactPerson: "Ana García",
+                    company: "Walmart de México",
+                    value: 120000,
+                    monthlyVolume: 5000,
+                    stage: "prospecto",
+                    email: "ana.garcia@walmart.com.mx",
+                    phone: "+52 961 234 5678",
+                    address: "Ciudad de México",
+                    lastContact: "2025-09-05",
+                    notes: "Necesitan distribución nacional, volúmenes altos",
+                    serviceType: "Distribución Nacional",
+                    priority: "Alta",
+                    source: "Cold Call"
+                },
+                {
+                    id: 2,
+                    name: "MercadoLibre",
+                    contactPerson: "Carlos Rodríguez",
+                    company: "MercadoLibre México",
+                    value: 85000,
+                    monthlyVolume: 8000,
+                    stage: "calificado",
+                    email: "carlos.rodriguez@mercadolibre.com",
+                    phone: "+52 961 987 6543",
+                    address: "Guadalajara, JAL",
+                    lastContact: "2025-09-04",
+                    notes: "Requieren last-mile delivery y trazabilidad completa",
+                    serviceType: "Last Mile + Fulfillment",
+                    priority: "Alta",
+                    source: "LinkedIn"
+                },
+                {
+                    id: 3,
+                    name: "Farmacias Similares",
+                    contactPerson: "María López",
+                    company: "Farmacias Similares",
+                    value: 45000,
+                    monthlyVolume: 2500,
+                    stage: "cotizacion",
+                    email: "maria.lopez@similares.com.mx",
+                    phone: "+52 961 456 7890",
+                    address: "Tuxtla Gutiérrez, CHIS",
+                    lastContact: "2025-09-03",
+                    notes: "Cotización enviada, esperando aprobación gerencial",
+                    serviceType: "Distribución Regional",
+                    priority: "Media",
+                    source: "Web"
+                },
+                {
+                    id: 4,
+                    name: "Amazon México",
+                    contactPerson: "Luis Martínez",
+                    company: "Amazon México",
+                    value: 200000,
+                    monthlyVolume: 12000,
+                    stage: "negociacion",
+                    email: "luis.martinez@amazon.com.mx",
+                    phone: "+52 961 789 0123",
+                    address: "Estado de México",
+                    lastContact: "2025-09-02",
+                    notes: "Negociando términos de SLA y penalidades",
+                    serviceType: "Fulfillment Completo",
+                    priority: "Crítica",
+                    source: "Referido"
+                },
+                {
+                    id: 5,
+                    name: "Liverpool",
+                    contactPerson: "Sandra Hernández",
+                    company: "El Puerto de Liverpool",
+                    value: 65000,
+                    monthlyVolume: 3200,
+                    stage: "cerrado",
+                    email: "sandra.hernandez@liverpool.com.mx",
+                    phone: "+52 961 345 6789",
+                    address: "Monterrey, NL",
+                    lastContact: "2025-08-28",
+                    notes: "Contrato firmado, inicio operaciones octubre 2025",
+                    serviceType: "Cross Docking",
+                    priority: "Alta",
+                    source: "Trade Show"
+                }
+            ]);
+
+            const [selectedClient, setSelectedClient] = useState(null);
+            const [showAddForm, setShowAddForm] = useState(false);
+            const [newClient, setNewClient] = useState({
+                name: "",
+                contactPerson: "",
+                company: "",
+                value: "",
+                monthlyVolume: "",
+                email: "",
+                phone: "",
+                address: "",
+                notes: "",
+                serviceType: "Distribución Nacional",
+                priority: "Media",
+                source: "Cold Call",
+                stage: "prospecto"
+            });
+
+            const stages = [
+                { id: "prospecto", name: "Prospecto", color: "bg-gray-100 border-gray-300", icon: Users, count: 0 },
+                { id: "calificado", name: "Calificado", color: "bg-blue-100 border-blue-300", icon: Building, count: 0 },
+                { id: "cotizacion", name: "Cotización", color: "bg-yellow-100 border-yellow-300", icon: FileText, count: 0 },
+                { id: "negociacion", name: "Negociación", color: "bg-orange-100 border-orange-300", icon: DollarSign, count: 0 },
+                { id: "cerrado", name: "Cerrado", color: "bg-green-100 border-green-300", icon: Package, count: 0 }
+            ];
+
+            const serviceTypes = [
+                "Distribución Nacional",
+                "Distribución Regional", 
+                "Last Mile Delivery",
+                "Fulfillment Completo",
+                "Cross Docking",
+                "Almacenamiento",
+                "Logística Inversa"
+            ];
+
+            const priorities = ["Baja", "Media", "Alta", "Crítica"];
+            const sources = ["Cold Call", "LinkedIn", "Web", "Referido", "Trade Show", "Email Marketing"];
+
+            stages.forEach(stage => {
+                stage.count = clients.filter(client => client.stage === stage.id).length;
+            });
+
+            const handleAddClient = () => {
+                if (newClient.name && newClient.company && newClient.contactPerson) {
+                    const client = {
+                        ...newClient,
+                        id: Date.now(),
+                        value: parseFloat(newClient.value) || 0,
+                        monthlyVolume: parseInt(newClient.monthlyVolume) || 0,
+                        lastContact: new Date().toISOString().split('T')[0]
+                    };
+                    setClients([...clients, client]);
+                    setNewClient({
+                        name: "", contactPerson: "", company: "", value: "", monthlyVolume: "", email: "", 
+                        phone: "", address: "", notes: "", serviceType: "Distribución Nacional", 
+                        priority: "Media", source: "Cold Call", stage: "prospecto"
+                    });
+                    setShowAddForm(false);
+                }
+            };
+
+            const moveClient = (clientId, newStage) => {
+                setClients(clients.map(client =>
+                    client.id === clientId ? { ...client, stage: newStage } : client
+                ));
+            };
+
+            const deleteClient = (clientId) => {
+                setClients(clients.filter(client => client.id !== clientId));
+                setSelectedClient(null);
+            };
+
+            const getStageValue = (stageId) => {
+                return clients
+                    .filter(client => client.stage === stageId)
+                    .reduce((sum, client) => sum + client.value, 0);
+            };
+
+            const getStageVolume = (stageId) => {
+                return clients
+                    .filter(client => client.stage === stageId)
+                    .reduce((sum, client) => sum + client.monthlyVolume, 0);
+            };
+
+            const getPriorityColor = (priority) => {
+                switch(priority) {
+                    case "Crítica": return "bg-red-100 text-red-800 border-red-200";
+                    case "Alta": return "bg-orange-100 text-orange-800 border-orange-200";
+                    case "Media": return "bg-yellow-100 text-yellow-800 border-yellow-200";
+                    case "Baja": return "bg-gray-100 text-gray-800 border-gray-200";
+                    default: return "bg-gray-100 text-gray-800 border-gray-200";
+                }
+            };
+
+            const ClientCard = ({ client }) => (
+                <div className="bg-white p-4 rounded-lg shadow-sm border border-gray-200 hover:shadow-md transition-shadow cursor-pointer mb-3">
+                    <div className="flex justify-between items-start mb-2">
+                        <div>
+                            <h4 className="font-semibold text-gray-800">{client.name}</h4>
+                            <p className="text-sm text-gray-600">{client.contactPerson}</p>
+                        </div>
+                        <span className={`text-xs px-2 py-1 rounded-full border ${getPriorityColor(client.priority)}`}>
+                            {client.priority}
+                        </span>
+                    </div>
+                    
+                    <p className="text-sm text-gray-600 mb-1">{client.company}</p>
+                    <p className="text-xs text-blue-600 mb-2">{client.serviceType}</p>
+                    
+                    <div className="flex justify-between items-center mb-2">
+                        <span className="text-green-600 font-bold">${client.value.toLocaleString()}/mes</span>
+                        <span className="text-sm text-gray-500 flex items-center">
+                            <Package className="w-3 h-3 mr-1" />
+                            {client.monthlyVolume.toLocaleString()} paq/mes
+                        </span>
+                    </div>
+                    
+                    <div className="flex justify-between items-center">
+                        <span className="text-xs text-gray-400 flex items-center">
+                            <MapPin className="w-3 h-3 mr-1" />
+                            {client.address}
+                        </span>
+                        <button
+                            onClick={(e) => {e.stopPropagation(); setSelectedClient(client);}}
+                            className="p-1 hover:bg-gray-100 rounded"
+                        >
+                            <Eye className="w-3 h-3 text-gray-400" />
+                        </button>
+                    </div>
+                    
+                    <div className="mt-2 text-xs text-gray-400 flex items-center justify-between">
+                        <span className="flex items-center">
+                            <Calendar className="w-3 h-3 mr-1" />
+                            {client.lastContact}
+                        </span>
+                        <span className="text-gray-500">{client.source}</span>
+                    </div>
+
+                    <div className="flex justify-center gap-1 mt-2">
+                        {client.stage !== "prospecto" && (
+                            <button
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    const currentIndex = stages.findIndex(s => s.id === client.stage);
+                                    const prevStage = stages[currentIndex - 1];
+                                    if (prevStage) moveClient(client.id, prevStage.id);
+                                }}
+                                className="text-xs bg-gray-200 hover:bg-gray-300 px-2 py-1 rounded"
+                            >
+                                ←
+                            </button>
+                        )}
+                        {client.stage !== "cerrado" && (
+                            <button
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    const currentIndex = stages.findIndex(s => s.id === client.stage);
+                                    const nextStage = stages[currentIndex + 1];
+                                    if (nextStage) moveClient(client.id, nextStage.id);
+                                }}
+                                className="text-xs bg-blue-200 hover:bg-blue-300 px-2 py-1 rounded"
+                            >
+                                →
+                            </button>
+                        )}
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="max-w-7xl mx-auto p-6 bg-gray-50 min-h-screen">
+                    {/* Header */}
+                    <div className="flex justify-between items-center mb-6">
+                        <div className="flex items-center gap-3">
+                            <div className="bg-blue-600 p-2 rounded-lg">
+                                <Truck className="w-6 h-6 text-white" />
+                            </div>
+                            <div>
+                                <h1 className="text-3xl font-bold text-gray-900">Business Express</h1>
+                                <p className="text-gray-600">CRM - Pipeline de Ventas Logísticas</p>
+                            </div>
+                        </div>
+                        <button
+                            onClick={() => setShowAddForm(true)}
+                            className="bg-blue-600 text-white px-4 py-2 rounded-lg flex items-center gap-2 hover:bg-blue-700"
+                        >
+                            <Plus className="w-4 h-4" /> Nuevo Prospecto
+                        </button>
+                    </div>
+
+                    {/* Métricas */}
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
+                        <div className="bg-white p-4 rounded-lg shadow-sm">
+                            <div className="flex items-center justify-between mb-2">
+                                <Users className="w-5 h-5 text-blue-600" />
+                                <span className="text-sm text-gray-600">Clientes</span>
+                            </div>
+                            <p className="text-2xl font-bold text-blue-600">{clients.length}</p>
+                        </div>
+                        
+                        <div className="bg-white p-4 rounded-lg shadow-sm">
+                            <div className="flex items-center justify-between mb-2">
+                                <DollarSign className="w-5 h-5 text-green-600" />
+                                <span className="text-sm text-gray-600">Pipeline Total</span>
+                            </div>
+                            <p className="text-xl font-bold text-green-600">
+                                ${clients.reduce((sum, c) => sum + c.value, 0).toLocaleString()}
+                            </p>
+                        </div>
+                        
+                        <div className="bg-white p-4 rounded-lg shadow-sm">
+                            <div className="flex items-center justify-between mb-2">
+                                <Package className="w-5 h-5 text-purple-600" />
+                                <span className="text-sm text-gray-600">Volumen Mensual</span>
+                            </div>
+                            <p className="text-xl font-bold text-purple-600">
+                                {clients.reduce((sum, c) => sum + c.monthlyVolume, 0).toLocaleString()}
+                            </p>
+                        </div>
+                        
+                        <div className="bg-white p-4 rounded-lg shadow-sm">
+                            <div className="flex items-center justify-between mb-2">
+                                <Clock className="w-5 h-5 text-orange-600" />
+                                <span className="text-sm text-gray-600">En Negociación</span>
+                            </div>
+                            <p className="text-xl font-bold text-orange-600">
+                                ${getStageValue('negociacion').toLocaleString()}
+                            </p>
+                        </div>
+                        
+                        <div className="bg-white p-4 rounded-lg shadow-sm">
+                            <div className="flex items-center justify-between mb-2">
+                                <Truck className="w-5 h-5 text-gray-600" />
+                                <span className="text-sm text-gray-600">Cerrados</span>
+                            </div>
+                            <p className="text-xl font-bold text-gray-600">
+                                ${getStageValue('cerrado').toLocaleString()}
+                            </p>
+                        </div>
+                    </div>
+
+                    {/* Tablero Kanban */}
+                    <div className="grid grid-cols-1 lg:grid-cols-5 gap-4 mb-6">
+                        {stages.map(stage => {
+                            const StageIcon = stage.icon;
+                            return (
+                                <div key={stage.id} className={`${stage.color} p-4 rounded-lg min-h-96`}>
+                                    <div className="flex items-center justify-between mb-4">
+                                        <div className="flex items-center gap-2">
+                                            <StageIcon className="w-4 h-4 text-gray-600" />
+                                            <h3 className="font-semibold text-gray-700">{stage.name}</h3>
+                                        </div>
+                                        <span className="bg-white px-2 py-1 rounded-full text-xs font-medium">
+                                            {stage.count}
+                                        </span>
+                                    </div>
+                                    
+                                    <div className="mb-4 text-xs space-y-1">
+                                        <div className="flex justify-between">
+                                            <span className="text-gray-600">Valor:</span>
+                                            <span className="font-semibold text-green-700">
+                                                ${getStageValue(stage.id).toLocaleString()}
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between">
+                                            <span className="text-gray-600">Volumen:</span>
+                                            <span className="font-semibold text-purple-700">
+                                                {getStageVolume(stage.id).toLocaleString()} paq
+                                            </span>
+                                        </div>
+                                    </div>
+                                    
+                                    <div className="space-y-2">
+                                        {clients
+                                            .filter(client => client.stage === stage.id)
+                                            .map(client => (
+                                                <ClientCard key={client.id} client={client} />
+                                            ))}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+
+                    {/* Modal Agregar Cliente */}
+                    {showAddForm && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                            <div className="bg-white p-6 rounded-lg w-full max-w-2xl max-h-screen overflow-y-auto">
+                                <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
+                                    <Plus className="w-5 h-5" />
+                                    Nuevo Prospecto - Business Express
+                                </h3>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <input
+                                        type="text"
+                                        placeholder="Nombre del cliente/empresa"
+                                        value={newClient.name}
+                                        onChange={(e) => setNewClient({...newClient, name: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <input
+                                        type="text"
+                                        placeholder="Persona de contacto"
+                                        value={newClient.contactPerson}
+                                        onChange={(e) => setNewClient({...newClient, contactPerson: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <input
+                                        type="text"
+                                        placeholder="Empresa"
+                                        value={newClient.company}
+                                        onChange={(e) => setNewClient({...newClient, company: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <input
+                                        type="number"
+                                        placeholder="Valor mensual estimado ($)"
+                                        value={newClient.value}
+                                        onChange={(e) => setNewClient({...newClient, value: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <input
+                                        type="number"
+                                        placeholder="Volumen mensual (paquetes)"
+                                        value={newClient.monthlyVolume}
+                                        onChange={(e) => setNewClient({...newClient, monthlyVolume: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <select
+                                        value={newClient.serviceType}
+                                        onChange={(e) => setNewClient({...newClient, serviceType: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    >
+                                        {serviceTypes.map(service => (
+                                            <option key={service} value={service}>{service}</option>
+                                        ))}
+                                    </select>
+                                    <input
+                                        type="email"
+                                        placeholder="Email"
+                                        value={newClient.email}
+                                        onChange={(e) => setNewClient({...newClient, email: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <input
+                                        type="tel"
+                                        placeholder="Teléfono"
+                                        value={newClient.phone}
+                                        onChange={(e) => setNewClient({...newClient, phone: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <input
+                                        type="text"
+                                        placeholder="Dirección/Ciudad"
+                                        value={newClient.address}
+                                        onChange={(e) => setNewClient({...newClient, address: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    />
+                                    <select
+                                        value={newClient.priority}
+                                        onChange={(e) => setNewClient({...newClient, priority: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    >
+                                        {priorities.map(priority => (
+                                            <option key={priority} value={priority}>{priority}</option>
+                                        ))}
+                                    </select>
+                                    <select
+                                        value={newClient.source}
+                                        onChange={(e) => setNewClient({...newClient, source: e.target.value})}
+                                        className="w-full p-2 border rounded-lg"
+                                    >
+                                        {sources.map(source => (
+                                            <option key={source} value={source}>{source}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <textarea
+                                    placeholder="Notas y requerimientos específicos"
+                                    value={newClient.notes}
+                                    onChange={(e) => setNewClient({...newClient, notes: e.target.value})}
+                                    className="w-full p-2 border rounded-lg h-20 mt-4"
+                                />
+                                <div className="flex gap-2 mt-6">
+                                    <button
+                                        onClick={handleAddClient}
+                                        className="flex-1 bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700"
+                                    >
+                                        Agregar Prospecto
+                                    </button>
+                                    <button
+                                        onClick={() => setShowAddForm(false)}
+                                        className="flex-1 bg-gray-300 text-gray-700 py-2 rounded-lg hover:bg-gray-400"
+                                    >
+                                        Cancelar
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Modal Ver Cliente */}
+                    {selectedClient && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                            <div className="bg-white p-6 rounded-lg w-full max-w-2xl max-h-screen overflow-y-auto">
+                                <div className="flex justify-between items-start mb-4">
+                                    <div>
+                                        <h3 className="text-xl font-semibold flex items-center gap-2">
+                                            <Building className="w-5 h-5" />
+                                            {selectedClient.name}
+                                        </h3>
+                                        <p className="text-gray-600">{selectedClient.contactPerson}</p>
+                                    </div>
+                                    <div className="flex gap-2">
+                                        <span className={`text-xs px-3 py-1 rounded-full border ${getPriorityColor(selectedClient.priority)}`}>
+                                            {selectedClient.priority}
+                                        </span>
+                                        <button
+                                            onClick={() => deleteClient(selectedClient.id)}
+                                            className="text-red-500 hover:bg-red-50 p-1 rounded"
+                                        >
+                                            <Trash2 className="w-4 h-4" />
+                                        </button>
+                                    </div>
+                                </div>
+                                
+                                <div className="grid grid-cols-2 gap-4 mb-4">
+                                    <div className="bg-gray-50 p-3 rounded">
+                                        <h4 className="font-medium text-gray-700 mb-2">Información Comercial</h4>
+                                        <div className="space-y-1 text-sm">
+                                            <div className="flex items-center gap-2">
+                                                <DollarSign className="w-4 h-4 text-green-500" />
+                                                <span className="font-semibold text-green-600">
+                                                    ${selectedClient.value.toLocaleString()}/mes
+                                                </span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <Package className="w-4 h-4 text-purple-500" />
+                                                <span>{selectedClient.monthlyVolume.toLocaleString()} paquetes/mes</span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <Truck className="w-4 h-4 text-blue-500" />
+                                                <span>{selectedClient.serviceType}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    
+                                    <div className="bg-gray-50 p-3 rounded">
+                                        <h4 className="font-medium text-gray-700 mb-2">Contacto</h4>
+                                        <div className="space-y-1 text-sm">
+                                            <div className="flex items-center gap-2">
+                                                <Mail className="w-4 h-4 text-gray-500" />
+                                                <span>{selectedClient.email}</span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <Phone className="w-4 h-4 text-gray-500" />
+                                                <span>{selectedClient.phone}</span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <MapPin className="w-4 h-4 text-gray-500" />
+                                                <span>{selectedClient.address}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                
+                                <div className="bg-gray-50 p-3 rounded mb-4">
+                                    <h4 className="font-medium text-gray-700 mb-2">Seguimiento</h4>
+                                    <div className="flex justify-between text-sm">
+                                        <span>Último contacto: {selectedClient.lastContact}</span>
+                                        <span>Fuente: {selectedClient.source}</span>
+                                    </div>
+                                </div>
+                                
+                                {selectedClient.notes && (
+                                    <div className="mb-4">
+                                        <h4 className="font-medium text-gray-700 mb-2">Notas y Requerimientos:</h4>
+                                        <p className="text-gray-600 bg-gray-50 p-3 rounded">{selectedClient.notes}</p>
+                                    </div>
+                                )}
+                                
+                                <button
+                                    onClick={() => setSelectedClient(null)}
+                                    className="w-full bg-blue-600 text-white py-2 rounded-lg hover:bg-blue-700"
+                                >
+                                    Cerrar
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        ReactDOM.render(<BusinessExpressCRM />, document.getElementById('root'));
+    </script>
+
+</body></html>
